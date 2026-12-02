@@ -62,14 +62,19 @@ public:
         fs = sampleRate;
         D = std::max(1, (int) std::lround(fs / 11025.0));
         fsd = fs / D;
-        tauMax = (int) (fsd / 70.0) + 2;
-        tauMin = std::max(2, (int) (fsd / 1100.0));
+        tauCap = (int) (fsd / 70.0) + 2;
+        setRange(70.0, 1100.0);
         hop = std::max(32, (int) (0.0043 * fs));
         ring.assign(R, 0.0f);
-        lin.assign((size_t) (Wmax + tauMax + 4), 0.0f);
-        dif.assign((size_t) tauMax + 3, 0.0f);
+        lin.assign((size_t) (Wmax + tauCap + 4), 0.0f);
+        dif.assign((size_t) tauCap + 3, 0.0f);
         cm = dif;
         reset();
+    }
+    void setRange(double fminHz, double fmaxHz)   // detection range (register / layer)
+    {
+        tauMax = std::min(tauCap, (int) (fsd / std::max(40.0, fminHz)) + 2);
+        tauMin = std::max(2, (int) (fsd / std::min(1500.0, fmaxHz)));
     }
     void reset()
     {
@@ -164,7 +169,7 @@ private:
 
     static constexpr int R = 1024, Wmax = 256;
     double fs = 44100.0, fsd = 11025.0, acc = 0.0, f0 = 0.0, period = 0.0, conf = 0.0, floorRms = 0.0, prevTau = 0.0, pending = 0.0;
-    int D = 4, tauMax = 160, tauMin = 10, hop = 200, rpos = 0, accN = 0, hopCnt = 0, missed = 0;
+    int D = 4, tauMax = 160, tauMin = 10, tauCap = 160, hop = 200, rpos = 0, accN = 0, hopCnt = 0, missed = 0;
     bool isVoiced = false, havePrev = false;
     std::vector<float> ring, lin, dif, cm;
 };
@@ -271,9 +276,20 @@ public:
         if (!force && m == mode && t == tonic && eastern_ == eastern) return;
         if (m != mode || t != tonic) haveHeld = false;
         mode = m; tonic = t; eastern = eastern_;
-        alpha = 1.0 - std::exp(-1.0 / ((eastern ? 0.020 : 0.002) * fs));
+        alpha = 1.0 - std::exp(-1.0 / ((eastern ? eastMs * 0.001 : 0.002) * fs));
         xfInc = 1.0 / (0.003 * fs);
         kSmooth = (float) (1.0 - std::exp(-1.0 / (0.0015 * fs)));
+    }
+    void setEasternRetuneMs(double ms)
+    {
+        ms = std::max(1.0, std::min(400.0, ms)); if (std::fabs(ms - eastMs) < 1e-9) return;
+        eastMs = ms; if (eastern) alpha = 1.0 - std::exp(-1.0 / (eastMs * 0.001 * fs));
+    }
+    void setRegister(int r)   // 0 auto, 1 low, 2 mid, 3 high
+    {
+        if (r == regSel) return; regSel = r;
+        static const double lo[4] = {70.0, 70.0, 100.0, 200.0}, hi[4] = {1100.0, 320.0, 560.0, 1100.0};
+        trk.setRange(lo[std::max(0, std::min(3, r))], hi[std::max(0, std::min(3, r))]);
     }
     void setFormantPreserve(bool on) { if (on && !formant) { for (auto& l : latA) l.clear(); for (auto& l : latS) l.clear(); } formant = on; }
     void forceRatio(double r) { forced = r; }                 // test hook (<=0 disables)
@@ -403,7 +419,7 @@ private:
     static constexpr int B = 1 << 14, M = B - 1;
     double fs = 44100.0, ratio = 1.0, ratioTarget = 1.0, alpha = 0.01, xfInc = 0.01, Pest = 350.0;
     double dA = 100.0, dB = 100.0, xf = 1.0, held = 0.0, forced = 0.0, center = 0.0, slopeSm = 0.0;
-    float kSmooth = 0.02f; double prevMed = 0.0; bool haveMed = false;
+    float kSmooth = 0.02f; double eastMs = 20.0; int regSel = 0; double prevMed = 0.0; bool haveMed = false;
     static constexpr double LEAD = 0.008;
     int nch = 2, w = 0, mode = 0, tonic = 0, unvoiced = 0, histN = 0, hIdx = 0;
     bool eastern = false, xfading = false, haveHeld = false, haveCenter = false, formant = false;
@@ -415,9 +431,484 @@ private:
     PitchTracker trk; FormantLPC lpc;
 };
 } // namespace impro
+// =====================================================================
+//  Impro-Tune effect modules + processing chain (JUCE-free, unit-tested)
+//  Chain: PreComp -> Tune -> Comp -> DeEss -> EQ -> Clipper
+//         -> Delay (+Repeat) -> Reverb -> Limiter
+// =====================================================================
+#include <array>
+#include <cstring>
+namespace impro
+{
+inline float dbToLin(float db) { return std::pow(10.0f, db * 0.05f); }
+inline float linToDb(float l)  { return 20.0f * std::log10(std::max(l, 1.0e-9f)); }
+static const double kPi = 3.14159265358979323846;
+
+struct Params
+{
+    // tune
+    int maqam = 0, tonic = 0, layer = 0; bool oriental = false, tuneOn = true; float retuneMs = 20.0f;
+    // pre-tune compressor (light)
+    bool preOn = true; float preThresh = -24.0f, preRatio = 1.8f, preAtt = 20.0f, preRel = 200.0f, preMakeup = 0.0f;
+    // vocal processor
+    bool compOn = true; float compThresh = -18.0f, compRatio = 3.0f, compAtt = 8.0f, compRel = 100.0f, compMakeup = 3.0f;
+    bool dsOn = true;   float dsFreq = 6500.0f, dsThresh = -28.0f, dsAmount = 50.0f;
+    bool eqOn = true;   float eqLowCut = 80.0f, eqLowG = 0.0f, eqM1F = 350.0f, eqM1G = -1.5f, eqM2F = 3000.0f, eqM2G = 1.5f, eqHiG = 2.0f;
+    bool clipOn = true; float clipDrive = 3.0f, clipCeil = -1.0f;
+    bool limOn = true;  float limCeil = -1.0f, limRel = 80.0f;
+    // delay (Fruity Delay 2 style)
+    bool dlyOn = true;  float dlyPan = 0.0f, dlyVol = 70.0f; int dlyMode = 2; float dlyFb = 35.0f, dlyCut = 5000.0f, dlyTime = 300.0f, dlyOff = 0.0f, dlyDry = 100.0f;
+    // last-N-seconds repeat
+    float repLen = 1.0f, repSpeed = 1.0f; int repCount = 3; float repWet = 80.0f; bool repTrig = false, repStop = false;
+    // reverb
+    bool rvOn = true; int rvMode = 0; float rvLowCut = 75.0f, rvHighCut = 4000.0f, rvPre = 22.0f, rvSize = 40.0f, rvDiff = 100.0f;
+    int rvColor = 0; float rvDecay = 5.0f, rvDamp = 4000.0f, rvDry = 100.0f, rvWet = 20.0f;
+};
+
+struct Biquad
+{
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1[2] = {0, 0}, z2[2] = {0, 0};
+    void reset() { z1[0] = z1[1] = z2[0] = z2[1] = 0.0; }
+    inline float process(int c, float x)
+    {
+        const double y = b0 * x + z1[c]; z1[c] = b1 * x - a1 * y + z2[c]; z2[c] = b2 * x - a2 * y; return (float) y;
+    }
+    void set(double B0, double B1, double B2, double A0, double A1, double A2) { b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0; }
+    void lowpass(double fs, double f, double q)  { const double w = 2 * kPi * f / fs, c = std::cos(w), al = std::sin(w) / (2 * q); set((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al); }
+    void highpass(double fs, double f, double q) { const double w = 2 * kPi * f / fs, c = std::cos(w), al = std::sin(w) / (2 * q); set((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al); }
+    void bandpass(double fs, double f, double q) { const double w = 2 * kPi * f / fs, c = std::cos(w), al = std::sin(w) / (2 * q); set(al, 0, -al, 1 + al, -2 * c, 1 - al); }
+    void peaking(double fs, double f, double q, double db)
+    {
+        const double A = std::pow(10.0, db / 40), w = 2 * kPi * f / fs, c = std::cos(w), al = std::sin(w) / (2 * q);
+        set(1 + al * A, -2 * c, 1 - al * A, 1 + al / A, -2 * c, 1 - al / A);
+    }
+    void lowShelf(double fs, double f, double db)
+    {
+        const double A = std::pow(10.0, db / 40), w = 2 * kPi * f / fs, c = std::cos(w), s = std::sin(w) / std::sqrt(2.0) , t = 2 * std::sqrt(A) * s;
+        set(A * ((A + 1) - (A - 1) * c + t), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - t),
+            (A + 1) + (A - 1) * c + t, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - t);
+    }
+    void highShelf(double fs, double f, double db)
+    {
+        const double A = std::pow(10.0, db / 40), w = 2 * kPi * f / fs, c = std::cos(w), s = std::sin(w) / std::sqrt(2.0), t = 2 * std::sqrt(A) * s;
+        set(A * ((A + 1) + (A - 1) * c + t), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - t),
+            (A + 1) - (A - 1) * c + t, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - t);
+    }
+};
+
+// smooth on/off with a 10 ms cross-fade
+struct Fade
+{
+    float m = 0.0f, target = 0.0f, inc = 0.001f; bool init = false;
+    void prepare(double fs) { inc = (float) (1.0 / (0.010 * fs)); }
+    void set(bool on) { if (!init) { m = on ? 1.0f : 0.0f; init = true; } target = on ? 1.0f : 0.0f; }
+    bool settledOff() const { return m <= 0.0f && target <= 0.0f; }
+    bool settledOn() const { return m >= 1.0f && target >= 1.0f; }
+    inline float next() { if (m < target) m = std::min(target, m + inc); else if (m > target) m = std::max(target, m - inc); return m; }
+};
+
+// ---------------------------------------------------------------- compressor
+class Compressor
+{
+public:
+    void prepare(double sr) { fs = sr; env = 0.0f; pk = 0.0f; pd = std::exp(-1.0f / (0.008f * (float) fs)); }
+    void set(float thr, float ratio, float attMs, float relMs, float makeupDb)
+    {
+        thresh = thr; ratio_ = std::max(1.0f, ratio); makeup = makeupDb;
+        ca = std::exp(-1.0f / (std::max(0.1f, attMs) * 0.001f * (float) fs)); cr = std::exp(-1.0f / (std::max(1.0f, relMs) * 0.001f * (float) fs));
+    }
+    void process(float* l, float* r, int n)
+    {
+        const float W = 6.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const float lvl = std::max(std::fabs(l[i]), std::fabs(r[i]));
+            pk = lvl > pk ? lvl : pk * pd;                                  // fast peak detector (~8 ms decay)
+            const float db = linToDb(pk), over = db - thresh;
+            float gr;
+            if (2.0f * over < -W) gr = 0.0f;
+            else if (2.0f * std::fabs(over) <= W) { const float t = over + W * 0.5f; gr = (1.0f - 1.0f / ratio_) * t * t / (2.0f * W); }
+            else gr = over * (1.0f - 1.0f / ratio_);
+            env = gr > env ? ca * env + (1.0f - ca) * gr : cr * env + (1.0f - cr) * gr;
+            const float g = dbToLin(makeup - env); l[i] *= g; r[i] *= g;
+        }
+    }
+    float grDb() const { return env; }
+private:
+    double fs = 48000.0; float thresh = -18, ratio_ = 3, makeup = 0, ca = 0.99f, cr = 0.999f, env = 0.0f, pk = 0.0f, pd = 0.998f;
+};
+
+// ------------------------------------------------------------------ de-esser
+class DeEsser
+{
+public:
+    void prepare(double sr) { fs = sr; det.reset(); app.reset(); env = 0.0f; rel = std::exp(-1.0f / (0.030f * (float) fs)); }
+    void set(float f, float thr, float amountPct)
+    {
+        if (f != freq) { freq = f; det.bandpass(fs, f, 1.4); app.bandpass(fs, f, 1.4); }
+        thresh = thr; maxGr = 14.0f * amountPct * 0.01f;
+    }
+    void process(float* l, float* r, int n)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const float sc = std::fabs(det.process(0, 0.5f * (l[i] + r[i])));
+            env = sc > env ? sc : env * rel;
+            const float over = linToDb(env) - thresh;
+            const float gr = over > 0.0f ? std::min(maxGr, over * 0.75f) : 0.0f;
+            const float g = dbToLin(-gr);
+            const float bl = app.process(0, l[i]), br = app.process(1, r[i]);
+            l[i] -= (1.0f - g) * bl; r[i] -= (1.0f - g) * br;
+        }
+    }
+private:
+    double fs = 48000.0; Biquad det, app; float freq = -1, thresh = -28, maxGr = 7, env = 0, rel = 0.99f;
+};
+
+// ------------------------------------------------------------------------- EQ
+class EqFx
+{
+public:
+    void prepare(double sr) { fs = sr; for (auto& b : bq) b.reset(); last = Params(); first = true; }
+    void set(const Params& p)
+    {
+        if (!first && p.eqLowCut == last.eqLowCut && p.eqLowG == last.eqLowG && p.eqM1F == last.eqM1F && p.eqM1G == last.eqM1G
+            && p.eqM2F == last.eqM2F && p.eqM2G == last.eqM2G && p.eqHiG == last.eqHiG) return;
+        first = false; last = p;
+        bq[0].highpass(fs, std::max(20.0f, p.eqLowCut), 0.7071);
+        bq[1].lowShelf(fs, 120.0, p.eqLowG);
+        bq[2].peaking(fs, p.eqM1F, 1.0, p.eqM1G);
+        bq[3].peaking(fs, p.eqM2F, 1.0, p.eqM2G);
+        bq[4].highShelf(fs, std::min(10000.0, fs * 0.45), p.eqHiG);
+    }
+    void process(float* l, float* r, int n)
+    {
+        for (int i = 0; i < n; ++i) { float a = l[i], b = r[i]; for (auto& q : bq) { a = q.process(0, a); b = q.process(1, b); } l[i] = a; r[i] = b; }
+    }
+private:
+    double fs = 48000.0; std::array<Biquad, 5> bq; Params last; bool first = true;
+};
+
+// ----------------------------------------------- soft clipper (1st-order ADAA)
+class Clipper
+{
+public:
+    void prepare(double) { u1[0] = u1[1] = 0.0f; }
+    void set(float driveDb, float ceilDb) { drive = dbToLin(driveDb); ceil = dbToLin(ceilDb); }
+    void process(float* l, float* r, int n)
+    {
+        for (int i = 0; i < n; ++i) { l[i] = ceil * adaa(l[i] * drive / ceil, 0); r[i] = ceil * adaa(r[i] * drive / ceil, 1); }
+    }
+private:
+    static inline float F(float u) { const float a = std::fabs(u); return a > 15.0f ? a - 0.6931472f : std::log(std::cosh(u)); }
+    inline float adaa(float u, int c)
+    {
+        const float du = u - u1[c]; float y;
+        if (std::fabs(du) < 1.0e-4f) y = std::tanh(0.5f * (u + u1[c])); else y = (F(u) - F(u1[c])) / du;
+        u1[c] = u; return y;
+    }
+    float drive = 1.4f, ceil = 0.89f, u1[2] = {0, 0};
+};
+
+// ------------------------------------------------ look-ahead brickwall limiter
+class Limiter
+{
+public:
+    void prepare(double sr)
+    {
+        fs = sr; N = std::max(8, (int) std::lround(0.0007 * fs));
+        dl.assign((size_t) (N + 1), 0.0f); dr = dl; mg.assign((size_t) (N + 1), 1.0f); pk.assign((size_t) (N + 1), 0.0f);
+        sm.assign((size_t) (N + 1), 1.0f); pos = 0; rel = 1.0f; run = 1.0f * (float) (N + 1);
+    }
+    int latency() const { return N; }
+    void set(float ceilDb, float relMs) { ceil = dbToLin(ceilDb); rc = std::exp(-1.0f / (std::max(5.0f, relMs) * 0.001f * (float) fs)); }
+    void process(float* l, float* r, int n)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const size_t p = (size_t) pos;
+            dl[p] = l[i]; dr[p] = r[i]; pk[p] = std::max(std::fabs(l[i]), std::fabs(r[i]));
+            // min of required gain over the last N+1 samples
+            float peak = 0.0f; for (int k = 0; k <= N; ++k) peak = std::max(peak, pk[(size_t) k]);
+            const float m = peak > ceil ? ceil / peak : 1.0f;
+            rel = m < rel ? m : rc * rel + (1.0f - rc) * m;          // release (never above m)
+            rel = std::min(rel, m);
+            run += rel - sm[p]; sm[p] = rel;                           // running mean over N+1 values
+            const float g = run / (float) (N + 1);
+            const size_t o = (size_t) ((pos + 1) % (N + 1));          // oldest sample = delayed by N
+            l[i] = dl[o] * g; r[i] = dr[o] * g;
+            pos = (pos + 1) % (N + 1);
+        }
+    }
+private:
+    double fs = 48000.0; int N = 34, pos = 0; float ceil = 0.89f, rc = 0.999f, rel = 1.0f, run = 35.0f;
+    std::vector<float> dl, dr, mg, pk, sm;
+};
+
+// --------------------------------------------------------- stereo delay (FD2 style)
+class DelayFx
+{
+public:
+    void prepare(double sr)
+    {
+        fs = sr; sz = 1; while (sz < (int) (fs * 2.7)) sz <<= 1; mask = sz - 1;
+        bl.assign((size_t) sz, 0.0f); br = bl; w = 0; lpL = lpR = 0.0f; tS = oS = -1.0; wetG = 0.0f;
+    }
+    void set(const Params& p)
+    {
+        pan = p.dlyPan * 0.01f; mode = p.dlyMode; fb = std::min(0.95f, std::max(0.0f, p.dlyFb * 0.01f)); vol = p.dlyVol * 0.01f;
+        a = std::exp(-2.0f * (float) kPi * std::min(p.dlyCut, (float) (fs * 0.45)) / (float) fs); dryG = p.dlyDry * 0.01f;
+        tT = std::max(1.0, std::min(2000.0, (double) p.dlyTime)) * 0.001 * fs; oT = std::max(-500.0, std::min(500.0, (double) p.dlyOff)) * 0.001 * fs;
+        if (tS < 0) { tS = tT; oS = oT; }
+    }
+    void process(float* l, float* r, int n)
+    {
+        const float gl = std::cos((pan + 1.0f) * 0.7853982f) * 1.4142136f, gr = std::sin((pan + 1.0f) * 0.7853982f) * 1.4142136f;
+        const double sc = 1.0 - std::exp(-1.0 / (0.05 * fs)); const float sgn = mode == 1 ? -1.0f : 1.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            tS += (tT - tS) * sc; oS += (oT - oS) * sc;
+            const double tl = tS, tr = std::max(1.0, std::min((double) (sz - 8), tS + oS));
+            const float oL = rd(bl, tl), oR = rd(br, tr);
+            const float fL = mode == 2 ? oR : oL, fR = mode == 2 ? oL : oR;
+            lpL = (1.0f - a) * fL + a * lpL; lpR = (1.0f - a) * fR + a * lpR;
+            const float mono = 0.5f * (l[i] + r[i]) * vol; float inL, inR;
+            if (mode == 2) { inL = pan <= 0.0f ? mono : 0.0f; inR = pan > 0.0f ? mono : 0.0f; } else { inL = mono * gl; inR = mono * gr; }
+            bl[(size_t) w] = inL + sgn * fb * lpL; br[(size_t) w] = inR + sgn * fb * lpR;
+            l[i] = l[i] * dryG + oL; r[i] = r[i] * dryG + oR;
+            w = (w + 1) & mask;
+        }
+    }
+private:
+    float rd(const std::vector<float>& b, double d) const
+    {
+        const double pos = (double) w - d; const double fl = std::floor(pos); const int i1 = (int) fl; const float f = (float) (pos - fl);
+        const float y0 = b[(size_t) ((i1 - 1) & mask)], y1 = b[(size_t) (i1 & mask)], y2 = b[(size_t) ((i1 + 1) & mask)], y3 = b[(size_t) ((i1 + 2) & mask)];
+        return ((( 0.5f * (y3 - y0) + 1.5f * (y1 - y2)) * f + (y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3)) * f + 0.5f * (y2 - y0)) * f + y1;
+    }
+    double fs = 48000.0, tT = 14400.0, oT = 0.0, tS = -1.0, oS = -1.0; int sz = 1, mask = 0, w = 0, mode = 2;
+    float pan = 0, fb = 0.35f, vol = 0.7f, a = 0.5f, dryG = 1.0f, lpL = 0, lpR = 0, wetG = 0;
+    std::vector<float> bl, br;
+};
+
+// ------------------------------------------- repeat the last N seconds (<= 2 s)
+class Repeater
+{
+public:
+    void prepare(double sr)
+    {
+        fs = sr; cap = (int) (2.0 * fs) + 8; rsz = 1; while (rsz < cap + 64) rsz <<= 1; rmask = rsz - 1;
+        rl.assign((size_t) rsz, 0.0f); rr = rl; cl.assign((size_t) cap + 8, 0.0f); cr = cl; w = 0; state = 0; gain = 0.0f;
+        fadeStep = (float) (1.0 / (0.008 * fs));
+    }
+    void set(const Params& p) { len = std::max(0.1f, std::min(2.0f, p.repLen)); speed = std::max(0.25f, std::min(4.0f, p.repSpeed)); count = std::max(1, std::min(32, p.repCount)); wet = p.repWet * 0.01f; }
+    void trigger()
+    {
+        capLen = std::min((int) std::lround(len * fs), cap); if (capLen < 64) return;
+        for (int i = 0; i < capLen; ++i) { const size_t k = (size_t) ((w - capLen + i) & rmask); cl[(size_t) i] = rl[k]; cr[(size_t) i] = rr[k]; }
+        pos = 0.0; loopsLeft = count; state = 1;
+    }
+    void stop() { if (state == 1) state = 2; }
+    bool active() const { return state != 0; }
+    void write(const float* l, const float* r, int n) { for (int i = 0; i < n; ++i) { rl[(size_t) w] = l[i]; rr[(size_t) w] = r[i]; w = (w + 1) & rmask; } }
+    // adds the playback to l/r (call after write() of the same block)
+    void renderAdd(float* l, float* r, int n)
+    {
+        if (state == 0) return;
+        const float F = (float) std::min(0.004 * fs, capLen * 0.25);
+        for (int i = 0; i < n && state != 0; ++i)
+        {
+            const float target = state == 1 ? 1.0f : 0.0f;
+            gain += std::max(-fadeStep, std::min(fadeStep, target - gain));
+            const int i0 = (int) pos; const float f = (float) (pos - i0); const int i1 = std::min(i0 + 1, capLen - 1);
+            float w0 = 1.0f; const float p = (float) pos;
+            if (p < F) { const float u = p / F; w0 = 0.5f - 0.5f * std::cos(u * 3.14159265f); }
+            else if (p > (float) capLen - F) { const float u = ((float) capLen - p) / F; w0 = 0.5f - 0.5f * std::cos(std::max(0.0f, u) * 3.14159265f); }
+            const float sl = cl[(size_t) i0] + f * (cl[(size_t) i1] - cl[(size_t) i0]), sr = cr[(size_t) i0] + f * (cr[(size_t) i1] - cr[(size_t) i0]);
+            l[i] += sl * w0 * gain * wet; r[i] += sr * w0 * gain * wet;
+            pos += speed;
+            if (pos >= (double) capLen) { pos -= (double) capLen; if (--loopsLeft <= 0 && state == 1) state = 2; }
+            if (state == 2 && gain <= 0.0f) state = 0;
+        }
+    }
+private:
+    double fs = 48000.0, pos = 0.0; int cap = 0, rsz = 1, rmask = 0, w = 0, state = 0, capLen = 0, loopsLeft = 0, count = 3;
+    float len = 1.0f, speed = 1.0f, wet = 0.8f, gain = 0.0f, fadeStep = 0.01f; std::vector<float> rl, rr, cl, cr;
+};
+
+// ------------------------------------------------------------ algorithmic reverb
+class Reverb
+{
+public:
+    static constexpr int N = 8, NAP = 4;
+    void prepare(double sr)
+    {
+        fs = sr; const double k = fs / 44100.0;
+        static const int base[N] = {1087, 1223, 1361, 1499, 1609, 1747, 1879, 1993};
+        for (int i = 0; i < N; ++i) { baseLen[i] = base[i] * k; int s = 1; while (s < (int) (baseLen[i] * 2.1 + 64)) s <<= 1; ln[i].assign((size_t) s, 0.0f); lmask[i] = s - 1; lp[i] = 0.0f; cur[i] = baseLen[i]; ph[i] = i * 0.7; }
+        static const int apb[NAP] = {142, 107, 379, 277};
+        for (int i = 0; i < NAP; ++i) { apLen[i] = (int) (apb[i] * k); apBuf[i].assign((size_t) apLen[i] + 1, 0.0f); apPos[i] = 0; }
+        psz = 1; while (psz < (int) (fs * 0.4)) psz <<= 1; pmask = psz - 1; pbuf.assign((size_t) psz, 0.0f); pw = 0; w = 0;
+        hp.reset(); lpf.reset(); for (auto& b : col) b.reset();
+        first = true;
+    }
+    void set(const Params& p)
+    {
+        const float scale = 0.35f + 1.65f * std::max(0.0f, std::min(100.0f, p.rvSize)) * 0.01f;
+        const double decay = std::max(0.2, (double) p.rvDecay);
+        for (int i = 0; i < N; ++i) { tgt[i] = baseLen[i] * scale; g[i] = (float) std::pow(10.0, -3.0 * tgt[i] / (fs * decay)); }
+        { // high damping: decay time at the damping frequency is half of the low-frequency decay
+          double mean = 0.0; for (int i = 0; i < N; ++i) mean += tgt[i]; mean /= N;
+          const double aDb = 12.0 / (fs / mean), q = std::pow(10.0, aDb / 10.0) - 1.0;
+          const double fd = std::min((double) p.rvDamp, fs * 0.45), fc = std::min(fs * 0.45, fd / std::sqrt(std::max(q, 1.0e-6)));
+          damp = (float) std::exp(-2.0 * kPi * fc / fs); }
+        apG = 0.75f * std::max(0.0f, std::min(100.0f, p.rvDiff)) * 0.01f;
+        preS = std::max(0.0, std::min(300.0, (double) p.rvPre)) * 0.001 * fs;
+        if (first || p.rvLowCut != lastLC) hp.highpass(fs, std::max(20.0f, p.rvLowCut), 0.7071);
+        if (first || p.rvHighCut != lastHC) lpf.lowpass(fs, std::min(p.rvHighCut, (float) (fs * 0.45)), 0.7071);
+        if (first || p.rvColor != lastCol)
+        {
+            for (auto& b : col) { b.b0 = 1; b.b1 = b.b2 = b.a1 = b.a2 = 0; }
+            if (p.rvColor == 1) { col[0].lowShelf(fs, 250.0, 2.5); col[1].highShelf(fs, 5000.0, -2.5); }
+            else if (p.rvColor == 2) { col[1].highShelf(fs, 4000.0, 3.0); }
+            else if (p.rvColor == 3) { col[1].highShelf(fs, 3000.0, -4.0); }
+        }
+        lastLC = p.rvLowCut; lastHC = p.rvHighCut; lastCol = p.rvColor; first = false;
+    }
+    // reads inL/inR (not modified), writes the wet signal to wl/wr
+    void processWet(const float* inL, const float* inR, float* wl, float* wr, int n)
+    {
+        const float lenC = 1.0f - std::exp(-1.0f / (0.05f * (float) fs));
+        for (int i = 0; i < n; ++i)
+        {
+            const float mono = 0.5f * (inL[i] + inR[i]);
+            pbuf[(size_t) pw] = mono;
+            const double pp = (double) pw - preS; const double fl = std::floor(pp); const int i0 = (int) fl; const float f = (float) (pp - fl);
+            float x = pbuf[(size_t) (i0 & pmask)] + f * (pbuf[(size_t) ((i0 + 1) & pmask)] - pbuf[(size_t) (i0 & pmask)]);
+            pw = (pw + 1) & pmask;
+            x = lpf.process(0, hp.process(0, x));
+            for (int a = 0; a < NAP; ++a) { const size_t pz = (size_t) apPos[a]; const float d = apBuf[a][pz]; const float v = x - apG * d; apBuf[a][pz] = v; x = d + apG * v; apPos[a] = (apPos[a] + 1) % (apLen[a] + 1); }
+            float v[N]; float sum = 0.0f;
+            for (int j = 0; j < N; ++j)
+            {
+                cur[j] += (tgt[j] - cur[j]) * lenC; ph[j] += 6.2831853 * (0.17 + 0.061 * j) / fs; if (ph[j] > 6.2831853) ph[j] -= 6.2831853;
+                const double d = cur[j] + 4.0 * (fs / 44100.0) * std::sin(ph[j]);
+                const double pos = (double) w - d; const double fl2 = std::floor(pos); const int k0 = (int) fl2; const float fr = (float) (pos - fl2);
+                const float y = ln[j][(size_t) (k0 & lmask[j])] + fr * (ln[j][(size_t) ((k0 + 1) & lmask[j])] - ln[j][(size_t) (k0 & lmask[j])]);
+                float z = y * g[j]; lp[j] = (1.0f - damp) * z + damp * lp[j]; v[j] = lp[j]; sum += v[j];
+            }
+            const float s2 = sum * (2.0f / (float) N);
+            for (int j = 0; j < N; ++j) ln[j][(size_t) w & (size_t) lmask[j]] = (v[j] - s2) + x * 0.35f;
+            float oL = (v[0] - v[1] + v[2] - v[3] + v[4] - v[5] + v[6] - v[7]) * outScale, oR = (v[0] + v[1] - v[2] - v[3] + v[4] + v[5] - v[6] - v[7]) * outScale;
+            oL = col[1].process(0, col[0].process(0, oL)); oR = col[1].process(1, col[0].process(1, oR));
+            wl[i] = oL; wr[i] = oR; w = (w + 1) & 0x3fffffff;
+        }
+    }
+    float outScale = 0.5f;
+private:
+    double fs = 48000.0, baseLen[N] = {}, tgt[N] = {}, cur[N] = {}, ph[N] = {}, preS = 1000.0; int lmask[N] = {}, apLen[NAP] = {}, apPos[NAP] = {}, psz = 1, pmask = 0, pw = 0, w = 0, lastCol = -1;
+    float g[N] = {}, lp[N] = {}, damp = 0.5f, apG = 0.75f, lastLC = -1, lastHC = -1; bool first = true;
+    std::vector<float> ln[N], apBuf[NAP], pbuf; Biquad hp, lpf; std::array<Biquad, 2> col;
+};
+
+// --------------------------------------------------------------- whole chain
+class Chain
+{
+public:
+    void prepare(double sr)
+    {
+        fs = sr; tune.prepare(fs, 2); pre.prepare(fs); comp.prepare(fs); ds.prepare(fs); eq.prepare(fs); clip.prepare(fs); lim.prepare(fs);
+        dly.prepare(fs); rep.prepare(fs); rv.prepare(fs);
+        for (Fade* f : {&fPre, &fTune, &fComp, &fDs, &fEq, &fClip, &fLim, &fDly, &fRv}) { f->prepare(fs); f->init = false; }
+        Params d; dly.set(d); rv.set(d);
+    }
+    void process(float* l, float* r, int n, const Params& p)
+    {
+        for (int off = 0; off < n; off += BL) proc(l + off, r + off, std::min(BL, n - off), p);
+    }
+    int limiterLatency() const { return lim.latency(); }
+    impro::Engine& engine() { return tune; }
+private:
+    static constexpr int BL = 256;
+    template <class F> void bypassable(Fade& f, bool on, float* l, float* r, int n, F&& fn)
+    {
+        f.set(on);
+        if (f.settledOff()) return;
+        if (f.settledOn()) { fn(l, r, n); return; }
+        float a[BL], b[BL]; std::memcpy(a, l, sizeof(float) * (size_t) n); std::memcpy(b, r, sizeof(float) * (size_t) n);
+        fn(a, b, n);
+        for (int i = 0; i < n; ++i) { const float m = f.next(); l[i] += (a[i] - l[i]) * m; r[i] += (b[i] - r[i]) * m; }
+    }
+    void proc(float* l, float* r, int n, const Params& p)
+    {
+        pre.set(p.preThresh, p.preRatio, p.preAtt, p.preRel, p.preMakeup);
+        bypassable(fPre, p.preOn, l, r, n, [&](float* a, float* b, int k) { pre.process(a, b, k); });
+        tune.setParams(p.maqam, p.tonic, p.oriental); tune.setEasternRetuneMs(p.retuneMs); tune.setRegister(p.layer);
+        bypassable(fTune, p.tuneOn, l, r, n, [&](float* a, float* b, int k) { float* c[2] = {a, b}; tune.process(c, 2, k); });
+        comp.set(p.compThresh, p.compRatio, p.compAtt, p.compRel, p.compMakeup);
+        bypassable(fComp, p.compOn, l, r, n, [&](float* a, float* b, int k) { comp.process(a, b, k); });
+        ds.set(p.dsFreq, p.dsThresh, p.dsAmount);
+        bypassable(fDs, p.dsOn, l, r, n, [&](float* a, float* b, int k) { ds.process(a, b, k); });
+        eq.set(p);
+        bypassable(fEq, p.eqOn, l, r, n, [&](float* a, float* b, int k) { eq.process(a, b, k); });
+        clip.set(p.clipDrive, p.clipCeil);
+        bypassable(fClip, p.clipOn, l, r, n, [&](float* a, float* b, int k) { clip.process(a, b, k); });
+
+        std::memcpy(sendL, l, sizeof(float) * (size_t) n); std::memcpy(sendR, r, sizeof(float) * (size_t) n);   // vocal tap for Send mode
+        rep.set(p); if (p.repTrig) rep.trigger(); if (p.repStop) rep.stop();
+        rep.write(l, r, n);
+        dly.set(p);
+        bypassable(fDly, p.dlyOn, l, r, n, [&](float* a, float* b, int k) { dly.process(a, b, k); });
+        rep.renderAdd(l, r, n);
+
+        rv.set(p);
+        const bool send = p.rvMode == 1; const float dry = p.rvDry * 0.01f, wet = p.rvWet * 0.01f;
+        bypassable(fRv, p.rvOn, l, r, n, [&](float* a, float* b, int k)
+        {
+            float wl[BL], wr[BL];
+            if (send) { rv.processWet(sendL, sendR, wl, wr, k); for (int i = 0; i < k; ++i) { a[i] += wl[i] * wet; b[i] += wr[i] * wet; } }
+            else      { rv.processWet(a, b, wl, wr, k); for (int i = 0; i < k; ++i) { a[i] = a[i] * dry + wl[i] * wet; b[i] = b[i] * dry + wr[i] * wet; } }
+        });
+        lim.set(p.limCeil, p.limRel);
+        bypassable(fLim, p.limOn, l, r, n, [&](float* a, float* b, int k) { lim.process(a, b, k); });
+    }
+    double fs = 48000.0; impro::Engine tune; Compressor pre, comp; DeEsser ds; EqFx eq; Clipper clip; Limiter lim; DelayFx dly; Repeater rep; Reverb rv;
+    Fade fPre, fTune, fComp, fDs, fEq, fClip, fLim, fDly, fRv; float sendL[BL], sendR[BL];
+};
+} // namespace impro
 
 #ifndef IMPRO_ENGINE_ONLY
 #include <JuceHeader.h>
+
+// ---- parameter tables (ids are identical to the field names in impro::Params) ----
+struct FloatParamDef { const char* id; const char* name; float lo, hi, def, skew; };
+static const FloatParamDef kFloatParams[] = {
+    {"retuneMs","Oriental Retune (ms)",1,400,20,0.5f},
+    {"preThresh","Threshold",-60,0,-24,1},{"preRatio","Ratio",1,20,1.8f,0.5f},{"preAtt","Attack",0.1f,200,20,0.5f},{"preRel","Release",5,1500,200,0.5f},{"preMakeup","Makeup",-12,24,0,1},
+    {"compThresh","Threshold",-60,0,-18,1},{"compRatio","Ratio",1,20,3,0.5f},{"compAtt","Attack",0.1f,200,8,0.5f},{"compRel","Release",5,1500,100,0.5f},{"compMakeup","Makeup",-12,24,3,1},
+    {"dsFreq","Frequency",2000,12000,6500,0.5f},{"dsThresh","Threshold",-60,0,-28,1},{"dsAmount","Amount",0,100,50,1},
+    {"eqLowCut","Low Cut",20,500,80,0.5f},{"eqLowG","Low",-15,15,0,1},{"eqM1F","Mid 1 Hz",80,2000,350,0.5f},{"eqM1G","Mid 1 dB",-15,15,-1.5f,1},
+    {"eqM2F","Mid 2 Hz",800,10000,3000,0.5f},{"eqM2G","Mid 2 dB",-15,15,1.5f,1},{"eqHiG","High",-15,15,2,1},
+    {"clipDrive","Drive",0,24,3,1},{"clipCeil","Ceiling",-24,0,-1,1},
+    {"limCeil","Ceiling",-24,0,-1,1},{"limRel","Release",5,1000,80,0.5f},
+    {"dlyPan","Pan",-100,100,0,1},{"dlyVol","Volume",0,150,70,1},{"dlyFb","Feedback",0,95,35,1},{"dlyCut","Fb Cut",200,18000,5000,0.4f},
+    {"dlyTime","Time (ms)",1,2000,300,0.5f},{"dlyOff","Offset (ms)",-500,500,0,1},{"dlyDry","Dry",0,150,100,1},
+    {"repLen","Capture (s)",0.1f,2.0f,1.0f,1},{"repSpeed","Speed",0.25f,4.0f,1.0f,0.6f},{"repWet","Wet",0,150,80,1},
+    {"rvLowCut","Low Cut",20,600,75,0.5f},{"rvHighCut","High Cut",500,18000,4000,0.5f},{"rvPre","Pre-delay (ms)",0,300,22,0.6f},
+    {"rvSize","Room Size",0,100,40,1},{"rvDiff","Diffusion",0,100,100,1},{"rvDecay","Decay (s)",0.2f,20,5,0.5f},
+    {"rvDamp","High Damping",500,18000,4000,0.4f},{"rvDry","Dry",0,100,100,1},{"rvWet","Reverb",0,100,20,1}
+};
+struct BoolParamDef { const char* id; const char* name; bool def; };
+static const BoolParamDef kBoolParams[] = {
+    {"oriental","Oriental",false},{"tuneOn","Impro-Tune",true},{"preOn","Pre-Comp",true},{"compOn","Compressor",true},{"dsOn","De-Esser",true},
+    {"eqOn","EQ",true},{"clipOn","Clipper",true},{"limOn","Limiter",true},{"dlyOn","Delay",true},{"rvOn","Reverb",true}
+};
+#define IMPRO_FLOAT_FIELDS(X) X(retuneMs) X(preThresh) X(preRatio) X(preAtt) X(preRel) X(preMakeup) X(compThresh) X(compRatio) X(compAtt) X(compRel) X(compMakeup) \
+    X(dsFreq) X(dsThresh) X(dsAmount) X(eqLowCut) X(eqLowG) X(eqM1F) X(eqM1G) X(eqM2F) X(eqM2G) X(eqHiG) X(clipDrive) X(clipCeil) X(limCeil) X(limRel) \
+    X(dlyPan) X(dlyVol) X(dlyFb) X(dlyCut) X(dlyTime) X(dlyOff) X(dlyDry) X(repLen) X(repSpeed) X(repWet) X(rvLowCut) X(rvHighCut) X(rvPre) X(rvSize) X(rvDiff) \
+    X(rvDecay) X(rvDamp) X(rvDry) X(rvWet)
+#define IMPRO_BOOL_FIELDS(X) X(oriental) X(tuneOn) X(preOn) X(compOn) X(dsOn) X(eqOn) X(clipOn) X(limOn) X(dlyOn) X(rvOn)
+#define IMPRO_INT_FIELDS(X) X(maqam) X(tonic) X(layer) X(dlyMode) X(rvColor) X(rvMode) X(repCount)
 
 class ImproTuneAudioProcessor final : public juce::AudioProcessor
 {
@@ -430,19 +921,27 @@ public:
         juce::AudioProcessorValueTreeState::ParameterLayout p;
         p.add(std::make_unique<juce::AudioParameterChoice>("maqam","Maqam",maqams,0));
         p.add(std::make_unique<juce::AudioParameterChoice>("tonic","Tonic",tonics,0));
-        p.add(std::make_unique<juce::AudioParameterBool>("oriental","Oriental",false));
+        p.add(std::make_unique<juce::AudioParameterChoice>("layer","Layer",juce::StringArray{"Auto","Layer 1 (Low)","Layer 2 (Mid)","Layer 3 (High)"},0));
+        p.add(std::make_unique<juce::AudioParameterChoice>("dlyMode","Delay Mode",juce::StringArray{"Normal","Invert","Ping Pong"},2));
+        p.add(std::make_unique<juce::AudioParameterChoice>("rvColor","Reverb Color",juce::StringArray{"Flat","Warm","Bright","Dark"},0));
+        p.add(std::make_unique<juce::AudioParameterChoice>("rvMode","Reverb Mode",juce::StringArray{"Insert","Send"},0));
+        p.add(std::make_unique<juce::AudioParameterInt>("repCount","Number of Repeats",1,16,3));
+        for (const auto& b : kBoolParams) p.add(std::make_unique<juce::AudioParameterBool>(b.id, b.name, b.def));
+        for (const auto& f : kFloatParams) p.add(std::make_unique<juce::AudioParameterFloat>(f.id, f.name, juce::NormalisableRange<float>(f.lo, f.hi, 0.0f, f.skew), f.def));
         return p;
     }
 
     ImproTuneAudioProcessor() : AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::stereo(),true).withOutput("Output",juce::AudioChannelSet::stereo(),true)), state(*this,nullptr,"STATE",makeParams())
     {
-        pMaqam=state.getRawParameterValue("maqam"); pTonic=state.getRawParameterValue("tonic"); pEastern=state.getRawParameterValue("oriental");
+#define IMPRO_BIND(n) pt_##n = state.getRawParameterValue(#n);
+        IMPRO_FLOAT_FIELDS(IMPRO_BIND) IMPRO_BOOL_FIELDS(IMPRO_BIND) IMPRO_INT_FIELDS(IMPRO_BIND)
+#undef IMPRO_BIND
     }
     const juce::String getName() const override { return "Impro-Tune"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return 6.0; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram(int) override {}
@@ -450,7 +949,7 @@ public:
     void changeProgramName(int,const juce::String&) override {}
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
-    void prepareToPlay(double sampleRate,int) override { engine.prepare(sampleRate,2); }
+    void prepareToPlay(double sampleRate,int) override { chain.prepare(sampleRate); }
     void releaseResources() override {}
     bool isBusesLayoutSupported(const BusesLayout& l) const override
     {
@@ -461,18 +960,31 @@ public:
     {
         juce::ScopedNoDenormals noDenormals;
         const int n=b.getNumSamples(), chans=b.getNumChannels();
-        if(chans<1||n<1) return;
-        if(getTotalNumInputChannels()==1 && chans>1) b.copyFrom(1,0,b,0,0,n);
-        engine.setParams((int)pMaqam->load(), (int)pTonic->load(), pEastern->load()>0.5f);
-        float* ptr[2]={ b.getWritePointer(0), chans>1 ? b.getWritePointer(1) : nullptr };
-        engine.process(ptr, juce::jmin(2,chans), n);
+        if(chans<2||n<1) return;
+        if(getTotalNumInputChannels()==1) b.copyFrom(1,0,b,0,0,n);
+        impro::Params p;
+#define IMPRO_LOAD_F(n) p.n = pt_##n->load();
+#define IMPRO_LOAD_B(n) p.n = pt_##n->load() > 0.5f;
+#define IMPRO_LOAD_I(n) p.n = (int) pt_##n->load();
+        IMPRO_FLOAT_FIELDS(IMPRO_LOAD_F) IMPRO_BOOL_FIELDS(IMPRO_LOAD_B) IMPRO_INT_FIELDS(IMPRO_LOAD_I)
+#undef IMPRO_LOAD_F
+#undef IMPRO_LOAD_B
+#undef IMPRO_LOAD_I
+        p.repTrig = trigFlag.exchange(false); p.repStop = stopFlag.exchange(false);
+        chain.process(b.getWritePointer(0), b.getWritePointer(1), n, p);
     }
+    void requestRepeat() { trigFlag.store(true); }
+    void requestStopRepeat() { stopFlag.store(true); }
     void getStateInformation(juce::MemoryBlock& d) override { auto x=state.copyState().createXml(); copyXmlToBinary(*x,d); }
     void setStateInformation(const void* d,int n) override { std::unique_ptr<juce::XmlElement>x(getXmlFromBinary(d,n)); if(x)state.replaceState(juce::ValueTree::fromXml(*x)); }
 private:
-    impro::Engine engine;
-    std::atomic<float> *pMaqam=nullptr, *pTonic=nullptr, *pEastern=nullptr;
+    impro::Chain chain;
+    std::atomic<bool> trigFlag{false}, stopFlag{false};
+#define IMPRO_DECL(n) std::atomic<float>* pt_##n = nullptr;
+    IMPRO_FLOAT_FIELDS(IMPRO_DECL) IMPRO_BOOL_FIELDS(IMPRO_DECL) IMPRO_INT_FIELDS(IMPRO_DECL)
+#undef IMPRO_DECL
 };
+
 static const unsigned char kBackgroundJpg[] = {
 255,216,255,224,0,16,74,70,73,70,0,1,1,0,0,1,0,1,0,0,255,219,0,67,0,4,3,3,3,3,2,4,
 3,3,3,4,4,4,5,6,10,6,6,5,5,6,12,8,9,7,10,14,12,15,14,14,12,13,13,15,17,22,19,15,
@@ -5336,7 +5848,7 @@ namespace ui
     }
 }
 
-class ImproLook final : public juce::LookAndFeel_V4
+class ImproLook : public juce::LookAndFeel_V4
 {
 public:
     ImproLook()
@@ -5348,11 +5860,47 @@ public:
         setColour(juce::ComboBox::textColourId, juce::Colours::white);
         setColour(juce::ComboBox::backgroundColourId, juce::Colours::transparentBlack);
         setColour(juce::ComboBox::outlineColourId, juce::Colours::transparentBlack);
+        setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xffe8e8e8));
+        setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+        setColour(juce::Slider::textBoxBackgroundColourId, juce::Colours::transparentBlack);
+    }
+    juce::Font getLabelFont(juce::Label& l) override
+    {
+        if (dynamic_cast<juce::Slider*>(l.getParentComponent()) != nullptr) return juce::Font(12.0f, juce::Font::bold);
+        return l.getFont();
+    }
+    void drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, juce::Slider&) override
+    {
+        const auto r = juce::Rectangle<float>((float) x, (float) y, (float) w, (float) h).reduced(5.0f);
+        const float rad = juce::jmin(r.getWidth(), r.getHeight()) * 0.5f, cx = r.getCentreX(), cy = r.getCentreY(), ang = a0 + pos * (a1 - a0);
+        juce::Path track; track.addCentredArc(cx, cy, rad, rad, 0.0f, a0, a1, true);
+        g.setColour(juce::Colour(0xff2b1215)); g.strokePath(track, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        juce::Path val; val.addCentredArc(cx, cy, rad, rad, 0.0f, a0, ang, true);
+        g.setColour(juce::Colour(0xffff2a2a)); g.strokePath(val, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        const float br = rad * 0.70f;
+        g.setGradientFill(juce::ColourGradient(juce::Colour(0xff3a3a40), cx, cy - br, juce::Colour(0xff0c0c0f), cx, cy + br, false));
+        g.fillEllipse(cx - br, cy - br, br * 2.0f, br * 2.0f);
+        g.setColour(juce::Colour(0xff550a10)); g.drawEllipse(cx - br, cy - br, br * 2.0f, br * 2.0f, 1.0f);
+        g.setColour(juce::Colours::white);
+        g.drawLine(cx + std::sin(ang) * br * 0.35f, cy - std::cos(ang) * br * 0.35f, cx + std::sin(ang) * br * 0.92f, cy - std::cos(ang) * br * 0.92f, 2.2f);
+    }
+    void drawToggleButton(juce::Graphics& g, juce::ToggleButton& b, bool over, bool) override
+    {
+        const auto r = b.getLocalBounds().toFloat().reduced(1.0f); const bool on = b.getToggleState();
+        g.setColour(on ? juce::Colour(0xffc40f1c) : juce::Colour(0xff1b1b1f)); g.fillRoundedRectangle(r, r.getHeight() * 0.5f);
+        g.setColour(juce::Colour(0xffff2a2a).withAlpha(over ? 1.0f : 0.75f)); g.drawRoundedRectangle(r, r.getHeight() * 0.5f, 1.3f);
+        g.setColour(on ? juce::Colours::white : juce::Colour(0xff9a9a9a)); g.setFont(juce::Font(12.5f, juce::Font::bold));
+        g.drawText(on ? "ON" : "OFF", b.getLocalBounds(), juce::Justification::centred, false);
     }
     juce::Font getComboBoxFont(juce::ComboBox&) override { return juce::Font(24.0f, juce::Font::bold); }
     void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
     {
         const int w = box.getWidth(), h = box.getHeight();
+        if ((int) box.getProperties().getWithDefault("icon", 0) < 0)
+        {
+            label.setBounds(10, 0, w - 34, h); label.setFont(juce::Font(15.0f, juce::Font::bold));
+            label.setJustificationType(juce::Justification::centredLeft); label.setMinimumHorizontalScale(0.7f); return;
+        }
         label.setBounds((int) (0.25f * (float) w), 0, (int) (0.60f * (float) w), h);
         label.setFont(getComboBoxFont(box));
         label.setMinimumHorizontalScale(0.6f);
@@ -5361,6 +5909,13 @@ public:
     void drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box) override
     {
         const auto r = juce::Rectangle<float>(0.0f, 0.0f, (float) w, (float) h);
+        if ((int) box.getProperties().getWithDefault("icon", 0) < 0)
+        {
+            g.setColour(juce::Colour(0xff101014)); g.fillRoundedRectangle(r.reduced(1.0f), 7.0f);
+            g.setColour(juce::Colour(0xffff2a2a).withAlpha(box.isMouseOver() ? 1.0f : 0.75f)); g.drawRoundedRectangle(r.reduced(1.0f), 7.0f, 1.3f);
+            juce::Path t; const float ax = (float) w - 16.0f, ay = (float) h * 0.5f; t.addTriangle(ax - 6.0f, ay - 3.5f, ax + 6.0f, ay - 3.5f, ax, ay + 4.5f);
+            g.setColour(juce::Colours::white); g.fillPath(t); return;
+        }
         if (box.isMouseOver() || box.isPopupActive())
         {
             g.setColour(juce::Colour(0xffff1a1a).withAlpha(box.isPopupActive() ? 0.16f : 0.09f));
@@ -5419,47 +5974,246 @@ public:
     }
 };
 
+
+// ---------------------------------------------------------------------
+//  Pages: TUNE (artwork), VOCAL, DELAY, REVERB
+// ---------------------------------------------------------------------
+using APVTS = juce::AudioProcessorValueTreeState;
+
+class Knob final : public juce::Component
+{
+public:
+    Knob(APVTS& s, const juce::String& id, const juce::String& text)
+    {
+        label.setText(text, juce::dontSendNotification); label.setJustificationType(juce::Justification::centred);
+        label.setColour(juce::Label::textColourId, juce::Colour(0xffc9c9c9)); label.setFont(juce::Font(11.5f, juce::Font::bold));
+        label.setInterceptsMouseClicks(false, false);
+        slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag); slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 66, 14);
+        slider.setRotaryParameters(juce::MathConstants<float>::pi * 1.2f, juce::MathConstants<float>::pi * 2.8f, true);
+        addAndMakeVisible(label); addAndMakeVisible(slider);
+        att = std::make_unique<APVTS::SliderAttachment>(s, id, slider);
+    }
+    void resized() override { label.setBounds(0, 0, getWidth(), 14); slider.setBounds(0, 14, getWidth(), getHeight() - 14); }
+private:
+    juce::Label label; juce::Slider slider; std::unique_ptr<APVTS::SliderAttachment> att;
+};
+
+class ChoiceBox final : public juce::Component
+{
+public:
+    ChoiceBox(APVTS& s, const juce::String& id, const juce::String& text, const juce::StringArray& items)
+    {
+        label.setText(text, juce::dontSendNotification); label.setColour(juce::Label::textColourId, juce::Colour(0xffc9c9c9)); label.setFont(juce::Font(11.5f, juce::Font::bold));
+        label.setInterceptsMouseClicks(false, false);
+        box.addItemList(items, 1); box.getProperties().set("icon", -1); box.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        addAndMakeVisible(label); addAndMakeVisible(box);
+        att = std::make_unique<APVTS::ComboBoxAttachment>(s, id, box);
+    }
+    void resized() override { label.setBounds(0, 0, getWidth(), 14); box.setBounds(0, 15, getWidth(), getHeight() - 15); }
+private:
+    juce::Label label; juce::ComboBox box; std::unique_ptr<APVTS::ComboBoxAttachment> att;
+};
+
+class Section final : public juce::Component
+{
+public:
+    Section(APVTS& s, const juce::String& t, const juce::String& powerId, int columns) : state(s), title(t), cols(columns)
+    {
+        if (powerId.isNotEmpty())
+        {
+            power = std::make_unique<juce::ToggleButton>(); power->setMouseCursor(juce::MouseCursor::PointingHandCursor); addAndMakeVisible(*power);
+            pa = std::make_unique<APVTS::ButtonAttachment>(s, powerId, *power);
+        }
+    }
+    void knob(const juce::String& id, const juce::String& text) { knobs.push_back(std::make_unique<Knob>(state, id, text)); addAndMakeVisible(*knobs.back()); }
+    void choice(const juce::String& id, const juce::String& text, const juce::StringArray& items) { choices.push_back(std::make_unique<ChoiceBox>(state, id, text, items)); addAndMakeVisible(*choices.back()); }
+    void button(const juce::String& text, std::function<void()> fn)
+    {
+        auto b = std::make_unique<juce::TextButton>(text); b->onClick = std::move(fn);
+        b->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff7a0a12)); b->setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+        b->setMouseCursor(juce::MouseCursor::PointingHandCursor); addAndMakeVisible(*b); buttons.push_back(std::move(b));
+    }
+    void paint(juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat().reduced(1.0f);
+        g.setColour(juce::Colour(0xff0d0d10)); g.fillRoundedRectangle(r, 10.0f);
+        g.setColour(juce::Colour(0xffff2a2a).withAlpha(0.65f)); g.drawRoundedRectangle(r, 10.0f, 1.3f);
+        g.setColour(juce::Colours::white); g.setFont(juce::Font(15.0f, juce::Font::bold));
+        g.drawText(title, 14, 4, getWidth() - 90, 24, juce::Justification::centredLeft, false);
+    }
+    void resized() override
+    {
+        if (power) power->setBounds(getWidth() - 62, 7, 50, 20);
+        const int pad = 8, top = 32, cw = (getWidth() - 2 * pad) / juce::jmax(1, cols), ch = 82;
+        int i = 0, y = top;
+        for (auto& k : knobs) { k->setBounds(pad + (i % cols) * cw, top + (i / cols) * ch, cw, ch); ++i; }
+        if (!knobs.empty()) y = top + (((int) knobs.size() + cols - 1) / cols) * ch + 2;
+        for (auto& c : choices) { c->setBounds(pad + 4, y, getWidth() - 2 * pad - 8, 44); y += 46; }
+        if (!buttons.empty())
+        {
+            const int bw = (getWidth() - 2 * pad - 8 * ((int) buttons.size() - 1)) / (int) buttons.size(); int x = pad;
+            for (auto& b : buttons) { b->setBounds(x, y + 2, bw, 30); x += bw + 8; }
+        }
+    }
+private:
+    APVTS& state; juce::String title; int cols;
+    std::unique_ptr<juce::ToggleButton> power; std::unique_ptr<APVTS::ButtonAttachment> pa;
+    std::vector<std::unique_ptr<Knob>> knobs; std::vector<std::unique_ptr<ChoiceBox>> choices; std::vector<std::unique_ptr<juce::TextButton>> buttons;
+};
+
+class TabButton final : public juce::Button
+{
+public:
+    explicit TabButton(const juce::String& t) : juce::Button(t) { setClickingTogglesState(true); setRadioGroupId(4242); setMouseCursor(juce::MouseCursor::PointingHandCursor); }
+    void paintButton(juce::Graphics& g, bool over, bool) override
+    {
+        const bool on = getToggleState(); const auto r = getLocalBounds().toFloat();
+        if (on) { g.setColour(juce::Colour(0xff1a0709)); g.fillRect(r); }
+        g.setColour(on ? juce::Colours::white : (over ? juce::Colour(0xffdddddd) : juce::Colour(0xff8f8f8f))); g.setFont(juce::Font(15.0f, juce::Font::bold));
+        g.drawText(getName(), getLocalBounds(), juce::Justification::centred, false);
+        if (on) { g.setColour(juce::Colour(0xffff2a2a)); g.fillRect(8.0f, r.getBottom() - 3.0f, r.getWidth() - 16.0f, 3.0f); }
+    }
+};
+
+class TunePage final : public juce::Component
+{
+public:
+    TunePage(ImproTuneAudioProcessor& p, const juce::Image& bg) : background(bg)
+    {
+        maqam.addItemList({"Rast","Bayati","Hijaz","Hijazkar","Kurd","Nahawand","Ajam","Sikah","Saba","Huzam","Nikriz","Nawa Athar","Suznak","Jiharkah","Farahfaza","Pentatonic Minor","Pentatonic Major"}, 1);
+        tonic.addItemList({"Tonic C","Tonic C#","Tonic D","Tonic D#","Tonic E","Tonic F","Tonic F#","Tonic G","Tonic G#","Tonic A","Tonic A#","Tonic B"}, 1);
+        layer.addItemList({"Auto","Layer 1 (Low)","Layer 2 (Mid)","Layer 3 (High)"}, 1);
+        maqam.getProperties().set("icon", 0); tonic.getProperties().set("icon", 1); layer.getProperties().set("icon", -1);
+        for (auto* c : {&maqam, &tonic, &layer}) c->setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        tuneOn.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        addAndMakeVisible(maqam); addAndMakeVisible(tonic); addAndMakeVisible(mode); addAndMakeVisible(layer); addAndMakeVisible(tuneOn);
+        layerLabel.setText("LAYER", juce::dontSendNotification); layerLabel.setColour(juce::Label::textColourId, juce::Colour(0xffc9c9c9)); layerLabel.setFont(juce::Font(11.5f, juce::Font::bold));
+        layerLabel.setInterceptsMouseClicks(false, false); addAndMakeVisible(layerLabel);
+        retune = std::make_unique<Knob>(p.state, "retuneMs", "ORIENTAL RETUNE"); addAndMakeVisible(*retune);
+        a = std::make_unique<APVTS::ComboBoxAttachment>(p.state, "maqam", maqam);
+        t = std::make_unique<APVTS::ComboBoxAttachment>(p.state, "tonic", tonic);
+        l = std::make_unique<APVTS::ComboBoxAttachment>(p.state, "layer", layer);
+        m = std::make_unique<APVTS::ButtonAttachment>(p.state, "oriental", mode);
+        o = std::make_unique<APVTS::ButtonAttachment>(p.state, "tuneOn", tuneOn);
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(juce::Colours::black);
+        if (background.isValid()) { g.setImageResamplingQuality(juce::Graphics::highResamplingQuality); g.drawImage(background, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit); }
+    }
+    void resized() override
+    {
+        maqam.setBounds(39, 190, 323, 62); tonic.setBounds(397, 190, 324, 62); mode.setBounds(201, 287, 357, 82);
+        layerLabel.setBounds(24, 378, 120, 14); layer.setBounds(24, 394, 160, 34); tuneOn.setBounds(196, 402, 56, 22);
+        retune->setBounds(630, 372, 110, 80);
+    }
+private:
+    juce::Image background; juce::ComboBox maqam, tonic, layer; ModeButton mode; juce::ToggleButton tuneOn; juce::Label layerLabel; std::unique_ptr<Knob> retune;
+    std::unique_ptr<APVTS::ComboBoxAttachment> a, t, l; std::unique_ptr<APVTS::ButtonAttachment> m, o;
+};
+
+class VocalPage final : public juce::Component
+{
+public:
+    explicit VocalPage(APVTS& s)
+        : pre(s, "PRE-TUNE COMPRESSOR", "preOn", 3), comp(s, "COMPRESSOR", "compOn", 3), ds(s, "DE-ESSER", "dsOn", 3),
+          eq(s, "EQ", "eqOn", 4), clip(s, "CLIPPER", "clipOn", 2), lim(s, "LIMITER", "limOn", 2)
+    {
+        pre.knob("preThresh", "Threshold"); pre.knob("preRatio", "Ratio"); pre.knob("preAtt", "Attack"); pre.knob("preRel", "Release"); pre.knob("preMakeup", "Makeup");
+        comp.knob("compThresh", "Threshold"); comp.knob("compRatio", "Ratio"); comp.knob("compAtt", "Attack"); comp.knob("compRel", "Release"); comp.knob("compMakeup", "Makeup");
+        ds.knob("dsFreq", "Frequency"); ds.knob("dsThresh", "Threshold"); ds.knob("dsAmount", "Amount");
+        eq.knob("eqLowCut", "Low Cut"); eq.knob("eqLowG", "Low dB"); eq.knob("eqM1F", "Mid 1 Hz"); eq.knob("eqM1G", "Mid 1 dB");
+        eq.knob("eqM2F", "Mid 2 Hz"); eq.knob("eqM2G", "Mid 2 dB"); eq.knob("eqHiG", "High dB");
+        clip.knob("clipDrive", "Drive"); clip.knob("clipCeil", "Ceiling"); lim.knob("limCeil", "Ceiling"); lim.knob("limRel", "Release");
+        for (auto* c : {&pre, &comp, &ds, &eq, &clip, &lim}) addAndMakeVisible(*c);
+    }
+    void resized() override
+    {
+        pre.setBounds(10, 10, 240, 200); comp.setBounds(260, 10, 240, 200); ds.setBounds(510, 10, 240, 200);
+        eq.setBounds(10, 220, 480, 200); clip.setBounds(500, 220, 250, 100); lim.setBounds(500, 326, 250, 100);
+    }
+    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff050506)); }
+private:
+    Section pre, comp, ds, eq, clip, lim;
+};
+
+class DelayPage final : public juce::Component
+{
+public:
+    DelayPage(ImproTuneAudioProcessor& p)
+        : dly(p.state, "DELAY", "dlyOn", 4), rep(p.state, "REPEAT LAST (up to 2 s)", "", 2)
+    {
+        dly.knob("dlyPan", "In Pan"); dly.knob("dlyVol", "In Volume"); dly.knob("dlyFb", "Fb Volume"); dly.knob("dlyCut", "Fb Cut");
+        dly.knob("dlyTime", "Time"); dly.knob("dlyOff", "Offset"); dly.knob("dlyDry", "Dry Volume");
+        dly.choice("dlyMode", "FEEDBACK MODE", {"Normal", "Invert", "Ping Pong"});
+        rep.knob("repLen", "Capture"); rep.knob("repSpeed", "Speed"); rep.knob("repCount", "Repeats"); rep.knob("repWet", "Wet Level");
+        rep.button("REPEAT", [&p] { p.requestRepeat(); }); rep.button("STOP", [&p] { p.requestStopRepeat(); });
+        addAndMakeVisible(dly); addAndMakeVisible(rep);
+    }
+    void resized() override { dly.setBounds(10, 10, 480, 290); rep.setBounds(500, 10, 250, 290); }
+    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff050506)); }
+private:
+    Section dly, rep;
+};
+
+class ReverbPage final : public juce::Component
+{
+public:
+    explicit ReverbPage(APVTS& s) : rv(s, "REVERB", "rvOn", 5)
+    {
+        rv.knob("rvLowCut", "Low Cut"); rv.knob("rvHighCut", "High Cut"); rv.knob("rvPre", "Pre-delay"); rv.knob("rvSize", "Room Size"); rv.knob("rvDiff", "Diffusion");
+        rv.knob("rvDecay", "Decay"); rv.knob("rvDamp", "High Damping"); rv.knob("rvDry", "Dry"); rv.knob("rvWet", "Reverb");
+        rv.choice("rvColor", "COLOR", {"Flat", "Warm", "Bright", "Dark"}); rv.choice("rvMode", "MODE  (Insert = in series after the delay, Send = parallel from the vocal)", {"Insert", "Send"});
+        addAndMakeVisible(rv);
+    }
+    void resized() override { rv.setBounds(10, 10, 740, 330); }
+    void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff050506)); }
+private:
+    Section rv;
+};
+
 class ImproTuneEditor final : public juce::AudioProcessorEditor
 {
 public:
-    explicit ImproTuneEditor(ImproTuneAudioProcessor& p) : AudioProcessorEditor(p), proc(p)
+    explicit ImproTuneEditor(ImproTuneAudioProcessor& p) : AudioProcessorEditor(p)
     {
         background = juce::ImageFileFormat::loadFrom(kBackgroundJpg, sizeof(kBackgroundJpg));
         setLookAndFeel(&look);
-        setSize(760, 461); setResizable(false, false);
-        maqam.addItemList({"Rast","Bayati","Hijaz","Hijazkar","Kurd","Nahawand","Ajam","Sikah","Saba","Huzam","Nikriz","Nawa Athar","Suznak","Jiharkah","Farahfaza","Pentatonic Minor","Pentatonic Major"}, 1);
-        tonic.addItemList({"Tonic C","Tonic C#","Tonic D","Tonic D#","Tonic E","Tonic F","Tonic F#","Tonic G","Tonic G#","Tonic A","Tonic A#","Tonic B"}, 1);
-        maqam.getProperties().set("icon", 0); tonic.getProperties().set("icon", 1);
-        maqam.setMouseCursor(juce::MouseCursor::PointingHandCursor); tonic.setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        addAndMakeVisible(maqam); addAndMakeVisible(tonic); addAndMakeVisible(mode);
-        a = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(proc.state, "maqam", maqam);
-        t = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(proc.state, "tonic", tonic);
-        m = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(proc.state, "oriental", mode);
+        tune = std::make_unique<TunePage>(p, background); vocal = std::make_unique<VocalPage>(p.state);
+        delay = std::make_unique<DelayPage>(p); reverb = std::make_unique<ReverbPage>(p.state);
+        const char* names[4] = {"TUNE", "VOCAL", "DELAY", "REVERB"};
+        for (int i = 0; i < 4; ++i)
+        {
+            tabs[(size_t) i] = std::make_unique<TabButton>(names[i]); addAndMakeVisible(*tabs[(size_t) i]);
+            tabs[(size_t) i]->onClick = [this, i] { showPage(i); };
+        }
+        for (auto* c : {(juce::Component*) tune.get(), (juce::Component*) vocal.get(), (juce::Component*) delay.get(), (juce::Component*) reverb.get()}) addChildComponent(c);
+        setSize(760, 495); setResizable(false, false);
+        tabs[0]->setToggleState(true, juce::dontSendNotification); showPage(0);
     }
     ~ImproTuneEditor() override { setLookAndFeel(nullptr); }
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(juce::Colours::black);
-        if (background.isValid())
-        {
-            g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
-            g.drawImage(background, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
-        }
+        g.fillAll(juce::Colour(0xff050506));
+        g.setColour(juce::Colour(0xff0b0b0e)); g.fillRect(0, 0, getWidth(), 34);
+        g.setColour(juce::Colour(0xffff2a2a)); g.fillRect(0, 33, getWidth(), 2);
+        g.setColour(juce::Colours::white); g.setFont(juce::Font(16.0f, juce::Font::bold | juce::Font::italic));
+        g.drawText("IMPRO-TUNE", 14, 0, 140, 34, juce::Justification::centredLeft, false);
     }
     void resized() override
     {
-        maqam.setBounds(39, 190, 323, 62);
-        tonic.setBounds(397, 190, 324, 62);
-        mode.setBounds(201, 287, 357, 82);
+        const int tw = 110;
+        for (int i = 0; i < 4; ++i) tabs[(size_t) i]->setBounds(getWidth() - 4 * tw - 10 + i * tw, 0, tw, 33);
+        for (auto* c : {(juce::Component*) tune.get(), (juce::Component*) vocal.get(), (juce::Component*) delay.get(), (juce::Component*) reverb.get()}) c->setBounds(0, 35, 760, 461);
     }
 private:
-    ImproTuneAudioProcessor& proc;
-    juce::Image background;
-    ImproLook look;
-    juce::ComboBox maqam, tonic;
-    ModeButton mode;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> a, t;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> m;
+    void showPage(int i)
+    {
+        tune->setVisible(i == 0); vocal->setVisible(i == 1); delay->setVisible(i == 2); reverb->setVisible(i == 3);
+    }
+    juce::Image background; ImproLook look;
+    std::array<std::unique_ptr<TabButton>, 4> tabs;
+    std::unique_ptr<TunePage> tune; std::unique_ptr<VocalPage> vocal; std::unique_ptr<DelayPage> delay; std::unique_ptr<ReverbPage> reverb;
 };
 juce::AudioProcessorEditor* ImproTuneAudioProcessor::createEditor(){return new ImproTuneEditor(*this);}
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new ImproTuneAudioProcessor();}
